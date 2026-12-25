@@ -24,6 +24,11 @@ static const std::string DrmDir = "/sys/class/drm/";
 
 static constexpr std::chrono::milliseconds kFadeFrameInterval = 16ms;
 
+// A monitor does not answer DDC/CI while its link comes up, as when the session
+// starts, and nothing says when it will: 2, 4, 8, 16 and 32 seconds later.
+static constexpr std::chrono::milliseconds kFirstRetry = 2s;
+static constexpr int kRetries = 5;
+
 // A value asked for while the last one is still fading in, as a dragged slider's
 // or a held key's, follows this quickly so the panel keeps up.
 static constexpr std::chrono::milliseconds kFollowFade = 64ms;
@@ -163,6 +168,10 @@ BrightnessManager::BrightnessManager(dbus::Connection *session, dbus::Connection
     m_rescanTimer.setInterval(1500ms);
     m_rescanTimer.onTimeout = [this] {
         rescan();
+    };
+    m_retryTimer.setSingleShot(true);
+    m_retryTimer.onTimeout = [this] {
+        rescan(true);
     };
     m_fadeTimer.setInterval(kFadeFrameInterval);
     m_fadeTimer.onTimeout = [this] {
@@ -354,8 +363,11 @@ void BrightnessManager::handleBacklightWritten(const std::string &device)
     }
 }
 
-void BrightnessManager::rescan()
+void BrightnessManager::rescan(bool retry)
 {
+    if (!retry)
+        m_retries = 0;
+    m_retryTimer.stop();
     ++m_generation;
     const std::vector<std::string> connected = connectedConnectors();
     const std::vector<Display> backlights = scanBacklights(connected);
@@ -374,6 +386,14 @@ void BrightnessManager::rescan()
     }
     publish(std::move(displays));
 
+    // A retry asks only the monitors that have not answered yet.
+    if (retry) {
+        std::erase_if(candidates, [this](const DdcDisplay &candidate) {
+            return find(candidate.connector) != nullptr;
+        });
+    }
+
+    m_ddcCandidates = candidates.size();
     if (!candidates.empty())
         m_ddcWorker.probe(m_generation, std::move(candidates));
 }
@@ -468,7 +488,7 @@ void BrightnessManager::handleDdcProbed(uint64_t generation, const std::vector<D
     // Backlight values may have changed since the scan; m_displays holds the latest.
     std::vector<Display> displays;
     for (const Display &display : m_displays) {
-        if (display.kind == Kind::Backlight)
+        if (display.kind == Kind::Backlight || m_retries > 0)
             displays.push_back(display);
     }
     for (const DdcDisplay &entry : probed) {
@@ -488,7 +508,20 @@ void BrightnessManager::handleDdcProbed(uint64_t generation, const std::vector<D
             display.raw = known->raw;
         displays.push_back(display);
     }
+    // The first display is the default one, whichever answered first.
+    const auto firstDdc = std::find_if(displays.begin(), displays.end(), [](const Display &display) {
+        return display.kind == Kind::Ddc;
+    });
+    std::sort(firstDdc, displays.end(), [](const Display &a, const Display &b) {
+        return a.connector < b.connector;
+    });
     publish(std::move(displays));
+
+    if (probed.size() < m_ddcCandidates && m_retries < kRetries) {
+        m_retryTimer.setInterval(kFirstRetry * (1 << m_retries));
+        ++m_retries;
+        m_retryTimer.start();
+    }
 }
 
 void BrightnessManager::publish(std::vector<Display> displays)
